@@ -1,0 +1,5 @@
+customer_id,full_name,email,updated_at
+c003,Chloe Lee,CHLOE@EXAMPLE.COM,2026-12-01T10:00:00Z
+c001,Alice Smith,alice.old@example.com,2026-12-01T10:00:00Z
+c002,Bob Jones,bob@example.com,2026-12-01T10:00:00Z
+,Ignore This,ignore@example.com,2026-12-01T10:00:00Z

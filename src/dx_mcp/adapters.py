@@ -21,7 +21,7 @@ def content_text(content: Any) -> str:
 
 
 def analysis_request(value: str) -> bool:
-    return value.strip().startswith(("/show_dx", "[DX_ANALYSIS_REQUEST]"))
+    return value.strip().startswith(("/show_dx", "/skill:show-dx", "$show-dx", "[$show-dx]", "[DX_ANALYSIS_REQUEST]", "[DX_FREEBUFF_ANALYSIS]"))
 
 
 def normalized(data: dict) -> dict:
@@ -41,6 +41,8 @@ def normalized(data: dict) -> dict:
         if not any(item[f] for f in ("thought", "action", "observation")):
             raise ValueError(f"Step {number} has no recorded text. Remove empty placeholders explicitly.")
         item["source"] = raw.get("source", {"input_step": number})
+        if raw.get("timestamp") is not None:
+            item["timestamp"] = raw["timestamp"]
         steps.append(item)
     if not steps or not any(s["thought"] or s["action"] for s in steps):
         raise ValueError("No recorded assistant text or tool actions to analyze.")
@@ -70,28 +72,35 @@ def opencode(data: dict) -> dict:
             continue
         if role != "assistant" or excluded:
             continue
-        model = text(info.get("modelID") or info.get("model") or model)
+        model_ref = info.get("modelID") or info.get("model")
+        if isinstance(model_ref, dict):
+            model = "/".join(str(x) for x in (model_ref.get("providerID"), model_ref.get("id") or model_ref.get("modelID")) if x) or model
+        elif model_ref:
+            model = text(model_ref)
         for pi, part in enumerate(parts):
             kind = part.get("type", part.get("kind", ""))
             thought = action = observation = ""
-            if kind in {"text", "reasoning", "thinking", "message"}:
+            if kind in {"text", "message"}:
                 thought = content_text(part.get("content")) if isinstance(part.get("content"), list) else text(part.get("text") or part.get("content"))
             elif kind in {"tool", "tool-call", "tool_call"}:
                 state = part.get("state") or {}
                 name = text(part.get("tool") or part.get("name") or "tool")
                 action = name + ": " + text(state.get("input", part.get("input", part.get("arguments"))))
                 output = state.get("output", part.get("output", state.get("content")))
-                observation = content_text(output) if isinstance(output, list) else text(output)
+                observation = text(output)
                 error = state.get("error", part.get("error"))
                 if error:
                     observation += "\n" + text(error)
             elif kind in {"patch", "edit", "file-change", "file_change"}:
                 action = text(part)
+            elif kind in {"reasoning", "thinking"}:
+                continue
             else:
                 ignored.add(str(kind))
             if any((thought, action, observation)):
                 steps.append({"step": len(steps) + 1, "thought": thought, "action": action,
-                              "observation": observation, "source": {"message": mi, "part": pi}})
+                              "observation": observation, "source": {"message": mi, "part": pi,
+                              "message_id": info.get("id"), "part_id": part.get("id")}})
     result = normalized({"session_id": data.get("session_id") or exported.get("info", {}).get("id"),
                          "task": "\n\n".join(requests), "harness": "opencode", "model": model, "steps": steps})
     result["adapter_notes"] = ["Only recorded text and tool parts are included; no hidden reasoning."]
@@ -125,6 +134,8 @@ def codex(records: list[dict]) -> dict:
             value = content_text(payload.get("content", []))
             if payload.get("role") == "user":
                 excluded = analysis_request(value)
+                if excluded:
+                    break
                 if value and not excluded:
                     requests.append(value)
             elif payload.get("role") == "assistant" and value and not excluded:
@@ -132,8 +143,9 @@ def codex(records: list[dict]) -> dict:
         elif item_type in {"function_call", "custom_tool_call"} and not excluded:
             name = text(payload.get("name"))
             # Exclude DX analysis tools even if no slash-command marker is present.
-            if "dx_prepare_analysis" in name or "dx_submit_analysis_chunk" in name or "dx_start_analysis" in name:
-                continue
+            if any(tool in name for tool in ("dx_prepare_analysis", "dx_submit_analysis_chunk",
+                                            "dx_start_analysis", "dx_capture_codex_session")):
+                break
             step = {"step": len(steps) + 1, "action": name + ": " + text(payload.get("arguments", payload.get("input"))),
                     "source": {"line": line, "call_id": text(payload.get("call_id"))}}
             steps.append(step)
@@ -145,6 +157,8 @@ def codex(records: list[dict]) -> dict:
                 unmatched += 1
         elif item_type not in {"reasoning", "message"}:
             ignored.add(str(item_type))
+        if steps and steps[-1]["source"].get("line") == line and record.get("timestamp"):
+            steps[-1]["timestamp"] = record["timestamp"]
     result = normalized({"session_id": session_id, "model": model, "harness": "codex",
                          "task": "\n\n".join(requests), "steps": steps})
     result["adapter_notes"] = [
@@ -155,6 +169,100 @@ def codex(records: list[dict]) -> dict:
         result["adapter_notes"].append("Unsupported response_item types omitted: " + ", ".join(sorted(ignored)))
     if unmatched:
         result["adapter_notes"].append(f"Unmatched tool outputs omitted: {unmatched}")
+    return result
+
+
+def atif(data: dict) -> dict:
+    """Import ATIF v1 text without discarding messages beside tool calls."""
+    if not str(data.get("schema_version", "")).startswith("ATIF-v1."):
+        raise ValueError("This adapter supports ATIF v1; provide a v1 export.")
+    steps, requests = [], []
+    for raw in data.get("steps", []):
+        message = content_text(raw.get("message"))
+        if raw.get("source") == "user":
+            if analysis_request(message):
+                break
+            if message:
+                requests.append(message)
+            continue
+        if raw.get("source") != "agent":
+            continue
+        # Preserve every argument key, including full patches and file content.
+        calls = raw.get("tool_calls") or []
+        observation = raw.get("observation") or {}
+        item = {"step": raw["step_id"], "thought": message,
+                "action": text(calls) if calls else "",
+                "observation": text(observation) if observation else "",
+                "source": {"atif_step_id": raw["step_id"]}}
+        if raw.get("timestamp") is not None:
+            item["timestamp"] = raw["timestamp"]
+        if any(item[f] for f in ("thought", "action", "observation")):
+            steps.append(item)
+    agent = data.get("agent") or {}
+    result = normalized({"session_id": data.get("session_id"), "task": "\n\n".join(requests),
+                         "harness": agent.get("name"), "model": agent.get("model_name"), "steps": steps})
+    result["adapter_notes"] = ["ATIF v1 recorded messages, complete tool arguments and observations; reasoning_content is not imported."]
+    return result
+
+
+def codex_app(data: dict) -> dict:
+    """Import an app thread export verbatim, including hosted Codex runs."""
+    thread = data.get("thread") or {}
+    turns = data.get("turns")
+    if not isinstance(turns, list) or not thread.get("id"):
+        raise ValueError("Expected an app export with thread.id and turns.")
+    if data.get("page", {}).get("hasMore"):
+        raise ValueError("Export is paginated. Fetch and combine the remaining task turns first.")
+    steps, requests = [], []
+
+    def truncated(value):
+        if isinstance(value, dict):
+            return value.get("truncated") is True or any(truncated(v) for v in value.values())
+        return isinstance(value, list) and any(truncated(v) for v in value)
+
+    for turn in sorted(turns, key=lambda t: t.get("startedAt") or 0):
+        items = turn.get("items", [])
+        # The app may wrap the skill invocation in a Markdown link. Exclude the
+        # whole analysis turn, not just the MCP call at the end of that turn.
+        if any((item.get("type") == "userMessage" and analysis_request(content_text(item.get("content"))))
+               or (item.get("type") == "mcpToolCall" and item.get("tool", "").startswith("dx_"))
+               for item in items):
+            break
+        if turn.get("nextItemCursor"):
+            raise ValueError("Task items are paginated. Fetch and combine the remaining items first.")
+        for item in items:
+            kind = item.get("type")
+            if kind == "userMessage":
+                value = content_text(item.get("content"))
+                if value:
+                    requests.append(value)
+                continue
+            if kind not in {"agentMessage", "commandExecution", "fileChange", "mcpToolCall"}:
+                continue
+            if truncated(item):
+                raise ValueError("App export contains truncated task evidence. Export the full item rather than summarize it.")
+            thought = action = observation = ""
+            if kind == "agentMessage":
+                thought = text(item.get("text"))
+            elif kind == "commandExecution":
+                action = text(item.get("command"))
+                output = item.get("output", "")
+                observation = text(output.get("text")) if isinstance(output, dict) else text(output)
+            elif kind == "fileChange":
+                action = text(item.get("changes", []))
+            elif kind == "mcpToolCall":
+                action = text(item.get("tool")) + ": " + text(item.get("arguments"))
+                observation = text(item.get("result", item.get("output")))
+            if any((thought, action, observation)):
+                steps.append({"step": len(steps) + 1, "thought": thought, "action": action,
+                              "observation": observation,
+                              "source": {"turn_id": turn.get("id"), "item_id": item.get("id"),
+                                         "item_type": kind, "exit_code": item.get("exitCode"),
+                                         "status": item.get("status")}})
+    result = normalized({"session_id": thread["id"], "harness": "codex", "model": thread.get("model"),
+                         "task": "\n\n".join(requests), "steps": steps})
+    result["adapter_notes"] = ["Imported recorded app thread items, including code diffs; not a reconstructed chat summary.",
+                               "Host: " + text(thread.get("hostId", "unknown"))]
     return result
 
 
@@ -171,4 +279,8 @@ def load_input(value: str, source_format: str) -> dict:
         return normalized(data)
     if source_format == "opencode":
         return opencode(data)
-    raise ValueError("source_format must be normalized, codex, or opencode.")
+    if source_format == "atif":
+        return atif(data)
+    if source_format == "codex-app":
+        return codex_app(data)
+    raise ValueError("source_format must be normalized, codex, codex-app, opencode, or atif.")

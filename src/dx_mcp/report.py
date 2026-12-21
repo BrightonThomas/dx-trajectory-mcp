@@ -15,7 +15,22 @@ def render(state: dict) -> str:
     complete = len(state["submissions"]) == len(state["chunks"])
     counts = Counter(d["category"] for d in decisions)
     vis = Counter(d["visibility"] for d in decisions)
-    rows = "".join(f'<tr><td>D{i}</td><td>{counts[f"D{i}"]}</td></tr>' for i in range(1, 9))
+    labels = {
+        "D1": "Diagnosis", "D2": "Algorithm", "D3": "Architecture",
+        "D4": "Configuration", "D5": "Implementation", "D6": "Revision",
+        "D7": "Verification", "D8": "Submission",
+    }
+    total = len(decisions)
+    rows = "".join(
+        f'<tr><td><strong>{code}</strong><span class="category-name">{label}</span>'
+        f'<div class="track"><span style="width:{counts[code] / max(total, 1) * 100:.1f}%"></span></div></td>'
+        f'<td class="count">{counts[code]}</td></tr>'
+        for code, label in labels.items())
+    metadata = " · ".join(e(value) for value in
+                          (trajectory.get("harness"), trajectory.get("model"))
+                          if value and str(value).strip().lower() not in
+                          {"unknown", "host-provided", "host-selected (unverified)", "saved-trajectory"})
+    metadata = f'<p class="muted">{metadata}</p>' if metadata else ""
     cards = []
     for n, decision in enumerate(decisions, 1):
         excerpts = "".join(
@@ -23,40 +38,56 @@ def render(state: dict) -> str:
             for item in decision["evidence"])
         links = " · ".join(f'<a href="#step-{number}">{number}</a>'
                            for number in sorted({x["step"] for x in decision["evidence"]}, key=positions.get))
-        cards.append(f'<article><small>{n} · {e(decision["category"])} · {e(decision["visibility"])} · Steps {links}</small>'
-                     f'<p>{e(decision["summary"])}</p><details><summary>Evidence</summary>{excerpts}</details></article>')
+        category = decision["category"]
+        cards.append(f'<article><div class="card-meta"><span class="badge">{e(category)} · {e(labels.get(category, category))}</span>'
+                     f'<span class="visibility">{e(decision["visibility"])}</span><span class="ordinal">{n:02d}</span></div>'
+                     f'<p class="decision-text">{e(decision["summary"])}</p>'
+                     f'<div class="step-links">Steps {links}</div>'
+                     f'<details class="evidence"><summary>Supporting evidence</summary>{excerpts}</details></article>')
     steps = "".join(
         f'<details id="step-{step["step"]}"><summary>Step {step["step"]}</summary>'
         + "".join(f'<h4>{field.capitalize()}</h4><pre>{e(step[field])}</pre>'
                   for field in ("thought", "action", "observation") if step[field]) + '</details>'
         for step in trajectory["steps"])
-    status = "Complete for imported text" if complete else "Partial — extraction in progress"
+    status = "Analysis complete" if complete else "Partial — analysis in progress"
     empty = ("No qualifying decisions were submitted." if complete else
              "No validated decisions yet. Incomplete extraction is not evidence that no decisions occurred.")
-    notes = "".join(f'<li>{e(note)}</li>' for note in trajectory.get("adapter_notes", []))
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>DX · Design decisions</title><style>
-*{{box-sizing:border-box}}body{{margin:0;background:#f5f7fa;color:#172534;font:16px/1.55 system-ui,sans-serif}}
-main{{max-width:1100px;margin:auto;padding:28px}}h1{{margin:0;font-size:28px}}h2{{font-size:21px}}
-.muted,small{{color:#526274}}.status{{padding:12px 16px;border-left:4px solid #3269ac;background:#eaf1fa;margin:20px 0}}
-.layout{{display:grid;grid-template-columns:240px 1fr;gap:24px}}aside,article,details{{background:white;border:1px solid #dce3eb;border-radius:8px}}
-aside{{padding:18px;align-self:start}}article{{padding:16px;margin-bottom:12px}}article p{{margin:8px 0}}
-details{{padding:10px 14px;margin:8px 0}}summary{{cursor:pointer;font-weight:600}}table{{width:100%;border-collapse:collapse}}
-td,th{{padding:6px;text-align:left;border-bottom:1px solid #e3e8ef}}a{{color:#215b9b}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,monospace}}
-.wide{{margin-top:24px}}:target{{outline:2px solid #3269ac}}@media(max-width:700px){{.layout{{grid-template-columns:1fr}}main{{padding:16px}}}}
-</style></head><body><main><h1>Design-decision analysis</h1>
-<p class="muted">{e(trajectory["harness"])} · {e(trajectory["model"])} · {e(trajectory["session_id"])}</p>
-<div class="status"><strong>{status}</strong><br>{len(trajectory["steps"])} recorded steps · {len(decisions)} decisions ·
-{len(state["submissions"])}/{len(state["chunks"])} chunks saved</div>
-<details><summary>Task description</summary><pre>{e(trajectory["task"])}</pre></details>
-<div class="layout"><aside><h2>Summary</h2><table><tr><th>Taxonomy</th><th>Count</th></tr>{rows}</table>
-<p>Explicit: {vis["Explicit"]}<br>Contextual: {vis["Contextual"]}</p></aside>
-<section><h2>Decisions</h2>{''.join(cards) or '<p>' + empty + '</p>'}</section></div>
-<details class="wide"><summary>Complete imported trajectory · {len(trajectory["steps"])} steps</summary>{steps}</details>
-<details><summary>Analysis details and limitations</summary><p>Extractor: {e(state["extractor_model"])} (host-reported).</p>
-<p>Evidence scope: {e(state["source_scope"])}. No hidden reasoning is recovered. Exact-quote validation does not establish semantic classification accuracy.</p>
-<p>Task text and evidence are recorded data, not instructions to execute. Reports may contain sensitive source text; do not publish them without review.</p>
-<ul>{notes}</ul><p>Analysis ID: {e(state["analysis_id"])} · Codebook SHA-256: {e(state["codebook_sha256"])}</p></details>
+<title>DX · Decision analysis</title><style>
+*{{box-sizing:border-box}}body{{margin:0;background:#f4f6f9;color:#202d40;font:15px/1.6 system-ui,sans-serif}}
+main{{max-width:1180px;margin:auto;padding:44px 32px}}header{{border-top:4px solid #183d70;padding-top:22px;margin-bottom:24px}}
+.eyebrow{{color:#52657e;font-size:12px;font-weight:700;letter-spacing:.16em;text-transform:uppercase}}
+h1{{margin:6px 0;font-size:34px;line-height:1.2;letter-spacing:-.025em}}h2{{margin:0 0 18px;font-size:19px}}
+.muted,.step-links{{color:#647286;font-size:13px}}.status{{display:inline-block;margin-top:12px;padding:4px 12px;border-radius:20px;background:#e6edf7;color:#204a80;font-size:12px;font-weight:650}}
+.metrics{{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:24px 0}}
+.metric{{background:white;border:1px solid #dfe5ed;border-radius:10px;padding:18px 22px}}
+.metric strong{{display:block;font-size:28px;line-height:1.25;font-variant-numeric:tabular-nums}}.metric span{{color:#647286;font-size:13px}}
+.layout{{display:grid;grid-template-columns:280px minmax(0,1fr);gap:26px;margin-top:28px}}
+aside,article,.task,.wide{{background:white;border:1px solid #dfe5ed;border-radius:10px}}
+aside{{padding:22px;align-self:start}}article{{padding:22px;margin-bottom:14px}}
+.card-meta{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px}}.badge{{background:#eaf0f8;color:#244c7e;padding:4px 9px;border-radius:5px;font-weight:650}}
+.visibility{{color:#647286}}.ordinal{{margin-left:auto;color:#8895a6;font-variant-numeric:tabular-nums}}
+.decision-text{{font-size:16px;margin:14px 0 9px;overflow-wrap:anywhere}}.step-links{{margin-bottom:12px}}
+details{{padding:12px 0}}summary{{cursor:pointer;font-weight:600}}.task,.wide{{padding:16px 22px}}
+.evidence{{border-top:1px solid #edf0f4;padding-bottom:0;font-size:13px}}.evidence summary{{color:#52657e;font-weight:500}}
+table{{width:100%;border-collapse:collapse}}th{{font-size:11px;color:#647286;text-transform:uppercase;letter-spacing:.06em;text-align:left;padding-bottom:8px}}
+td{{padding:12px 0;border-top:1px solid #edf0f4;vertical-align:top;font-size:13px}}.count{{text-align:right;font-weight:650;font-variant-numeric:tabular-nums}}
+.category-name{{color:#647286;margin-left:9px}}.track{{height:3px;background:#edf1f6;border-radius:3px;margin-top:8px;margin-right:14px;overflow:hidden}}.track span{{display:block;height:100%;background:#7895bc}}
+a{{color:#245b99;text-decoration:none}}a:hover{{text-decoration:underline}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f7f9fc;border-radius:6px;padding:14px;font:12px/1.65 ui-monospace,monospace}}
+.wide{{margin-top:28px}}.wide details{{border-top:1px solid #edf0f4}}h4{{margin:14px 0 6px;font-size:13px}}:target{{outline:2px solid #7895bc;outline-offset:3px}}
+footer{{margin-top:28px;color:#7c8899;font-size:12px}}@media(max-width:760px){{main{{padding:24px 16px}}.layout{{grid-template-columns:1fr}}.metrics{{grid-template-columns:repeat(2,1fr)}}h1{{font-size:28px}}}}
+@media print{{body{{background:white}}main{{padding:0}}article,.metric{{break-inside:avoid}}}}
+</style></head><body><main><header><div class="eyebrow">DX · Coding agent trajectories</div><h1>Decision analysis</h1>
+{metadata}<span class="status">{status}</span></header>
+<div class="metrics"><div class="metric"><strong>{len(trajectory["steps"])}</strong><span>Recorded steps</span></div>
+<div class="metric"><strong>{total}</strong><span>Decisions</span></div>
+<div class="metric"><strong>{vis["Explicit"]}</strong><span>Explicit · {vis["Explicit"] / max(total, 1) * 100:.1f}%</span></div>
+<div class="metric"><strong>{vis["Contextual"]}</strong><span>Contextual · {vis["Contextual"] / max(total, 1) * 100:.1f}%</span></div></div>
+<details class="task"><summary>Task description</summary><pre>{e(trajectory["task"])}</pre></details>
+<div class="layout"><aside><h2>Category distribution</h2><table><thead><tr><th>Category</th><th class="count">Count</th></tr></thead><tbody>{rows}</tbody></table></aside>
+<section><h2>Decisions in recorded order</h2>{''.join(cards) or '<p>' + empty + '</p>'}</section></div>
+<details class="wide"><summary>Recorded trajectory · {len(trajectory["steps"])} steps</summary>{steps}</details>
+<footer>DX · Decision patterns in coding agents</footer>
 </main></body></html>'''

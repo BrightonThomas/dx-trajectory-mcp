@@ -10,3 +10,9 @@ dist/
 .env.*
 !.env.example
 *.log
+.codex/config.toml
+/.agents/mcp.json
+/opencode.jsonc
+examples/multi-source-data-merger/output/
+.opencode/node_modules/
+.freebuff/

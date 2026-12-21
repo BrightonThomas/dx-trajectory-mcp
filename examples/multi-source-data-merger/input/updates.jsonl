@@ -1,0 +1,4 @@
+{"customerId":"c003","name":"","email":"chloe.new@example.com","updated_at":"2026-12-01T12:30:00Z"}
+{"customerId":"c001","name":"","email":"ALICE@EXAMPLE.COM","updated_at":"2026-12-01T13:00:00Z"}
+{"customerId":"c005","name":" Eli Patel ","email":"eli@example.com","updated_at":"2026-12-01T14:00:00Z"}
+{"customerId":"","name":"Ignore Me","email":"skip@example.com","updated_at":"2026-12-01T14:00:00Z"}

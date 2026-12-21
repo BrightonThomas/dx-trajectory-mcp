@@ -1,0 +1,5 @@
+[
+  {"id": "c001", "name": "Alice Thomas", "email_address": "", "modified": "2026-12-01T11:00:00Z"},
+  {"id": "c004", "name": "Dina Wong", "email_address": "dina@example.com", "modified": "2026-12-01T11:00:00Z"},
+  {"id": " c002 ", "name": " ", "email_address": "BOB.NEW@EXAMPLE.COM", "modified": "2026-12-01T12:00:00Z"}
+]

@@ -1,0 +1,4 @@
+{"customerId":"c006","name":" Farah Khan ","email":"FARAH@EXAMPLE.COM","updated_at":"2026-12-01T15:00:00Z"}
+{"customerId":"broken",this is not valid JSON}
+{"customerId":"c007","name":"Invalid Timestamp","email":"invalid@example.com","updated_at":"not-a-date"}
+{"customerId":"","name":"Missing ID","email":"missing@example.com","updated_at":"2026-12-01T15:00:00Z"}

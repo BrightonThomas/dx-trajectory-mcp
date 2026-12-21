@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dx": {
+      "command": "/ABSOLUTE/PATH/TO/PYTHON",
+      "args": ["-m", "dx_mcp", "--workspace", "/ABSOLUTE/PATH/TO/PROJECT"]
+    }
+  }
+}

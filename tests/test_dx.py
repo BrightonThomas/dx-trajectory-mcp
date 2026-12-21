@@ -11,7 +11,8 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from dx_mcp.adapters import codex, normalized, opencode
+from dx_mcp.adapters import atif, codex, codex_app, normalized, opencode
+from dx_mcp.capture import capture_codex, find_codex_log, sessions_directory
 from dx_mcp.engine import Engine, fragment_steps
 
 
@@ -115,6 +116,108 @@ class EngineTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_explicit_session_directory_is_portable_and_lookup_is_read_only(self):
+        session_id = "00000000-0000-4000-8000-000000000003"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "custom-recordings"
+            root.mkdir()
+            path = root / f"rollout-example-{session_id}.jsonl"
+            original = json.dumps({"type": "session_meta", "payload": {"id": session_id}})
+            path.write_text(original, encoding="utf-8")
+            self.assertEqual(sessions_directory(root), root.resolve())
+            self.assertEqual(find_codex_log(session_id, root), path.resolve())
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(root.iterdir()), [path])
+
+    def test_hosted_app_export_preserves_code_and_excludes_linked_dx_turn(self):
+        data = {"thread": {"id": "hosted-thread", "hostId": "durable", "model": "test"},
+                "page": {"hasMore": False}, "turns": [
+                    {"id": "analysis", "startedAt": 2, "items": [
+                        {"type": "userMessage", "content": [{"type": "text", "text": "[$show-dx](skill.md)"}]},
+                        {"type": "agentMessage", "text": "EXCLUDED ANALYSIS"}]},
+                    {"id": "task", "startedAt": 1, "items": [
+                        {"type": "userMessage", "content": [{"type": "text", "text": "Merge customers."}]},
+                        {"type": "agentMessage", "id": "plan", "text": "I will index records by ID."},
+                        {"type": "fileChange", "id": "edit", "changes": [
+                            {"path": "merge.py", "diff": {"text": "+records = {}\n", "truncated": False}}]},
+                        {"type": "commandExecution", "id": "test", "command": "python check.py",
+                         "exitCode": 0, "output": {"text": "PASS", "truncated": False}},
+                        {"type": "agentMessage", "text": "Finished; the check passes."}]}]}
+        parsed = codex_app(data)
+        self.assertEqual(parsed["task"], "Merge customers.")
+        self.assertEqual(len(parsed["steps"]), 4)
+        self.assertIn("+records = {}", parsed["steps"][1]["action"])
+        self.assertEqual(parsed["steps"][2]["observation"], "PASS")
+        self.assertNotIn("EXCLUDED", json.dumps(parsed))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "export.json"
+            source.write_text(json.dumps(data), encoding="utf-8")
+            engine = Engine(Path(folder))
+            with self.assertRaisesRegex(ValueError, "session ID"):
+                engine.start_file(str(source), "codex-app", "test", expected_session_id="another-thread")
+            self.assertEqual(engine.start_file(str(source), "codex-app", "test",
+                                              expected_session_id="hosted-thread")["step_count"], 4)
+        data["turns"][1]["items"][3]["output"]["truncated"] = True
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            codex_app(data)
+
+    def test_atif_retains_message_with_all_tool_arguments_and_original_ids(self):
+        patch = {"file_path": "merge.py", "content": "def merge():\n    return {}\n",
+                 "old_string": "old", "new_string": "new", "chars": "x", "pattern": "*.json"}
+        data = atif({"schema_version": "ATIF-v1.8", "agent": {"name": "codex", "model_name": "test"},
+                     "steps": [
+                         {"step_id": 1, "source": "user", "message": "Environment context."},
+                         {"step_id": 2, "source": "user", "message": "Merge the customer records."},
+                         {"step_id": 3, "source": "agent", "message": "I will keep per-field ranks.",
+                          "timestamp": "2026-12-20T12:00:00Z", "reasoning_content": "PRIVATE_SCRATCHPAD_SENTINEL",
+                          "tool_calls": [{"tool_call_id": "c1", "function_name": "write", "arguments": patch}],
+                          "observation": {"results": [{"source_call_id": "c1", "content": "written"}]}}
+                     ]})
+        step = data["steps"][0]
+        self.assertIn("Merge the customer records.", data["task"])
+        self.assertEqual(step["step"], 3)
+        self.assertEqual(step["thought"], "I will keep per-field ranks.")
+        self.assertEqual(json.loads(step["action"])[0]["arguments"], patch)
+        self.assertIn("written", step["observation"])
+        self.assertEqual(step["timestamp"], "2026-12-20T12:00:00Z")
+        self.assertNotIn("PRIVATE_SCRATCHPAD_SENTINEL", json.dumps(data))
+
+    def test_native_capture_retains_code_messages_and_stops_before_dx(self):
+        session_id = "00000000-0000-4000-8000-000000000001"
+        code = "*** Begin Patch\n*** Add File: merge.py\n+" + "actual code " * 2500 + "\n*** End Patch"
+        def message(role, value):
+            return {"type": "response_item", "payload": {"type": "message", "role": role,
+                    "content": [{"type": "input_text" if role == "user" else "output_text", "text": value}]}}
+        records = [
+            {"type": "session_meta", "payload": {"id": session_id}},
+            {"type": "turn_context", "payload": {"model": "executing-model"}},
+            message("user", "Merge customers."), message("assistant", "I will index customers by ID."),
+            {"type": "response_item", "timestamp": "2026-12-20T12:00:00Z", "payload": {
+                "type": "custom_tool_call", "name": "apply_patch", "call_id": "patch1", "input": code}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "patch1", "output": "Patch saved."}},
+            message("assistant", "Finished. The tests pass."),
+            message("user", "$show-dx"),
+            {"type": "turn_context", "payload": {"model": "analysis-model"}},
+            message("assistant", "EXCLUDED DX analysis"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / f"rollout-2026-12-20-{session_id}.jsonl"
+            original = "\n".join(json.dumps(r) for r in records) + "\n"
+            path.write_text(original, encoding="utf-8")
+            result = capture_codex(session_id, root)
+            self.assertEqual(len(result["steps"]), 3)
+            self.assertEqual(result["steps"][1]["action"], "apply_patch: " + code)
+            self.assertEqual(result["steps"][1]["observation"], "Patch saved.")
+            self.assertEqual(result["steps"][-1]["thought"], "Finished. The tests pass.")
+            self.assertEqual(result["model"], "executing-model")
+            self.assertNotIn("EXCLUDED", json.dumps(result))
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            with self.assertRaises(ValueError):
+                capture_codex("../other-chat", root)
+            with self.assertRaises(ValueError):
+                capture_codex("00000000-0000-4000-8000-000000000002", root)
+
     def test_duplicate_step_ids_rejected(self):
         data = sample()
         data["steps"] *= 2
@@ -163,9 +266,17 @@ class ProtocolTests(unittest.TestCase):
                     self.assertIn("DX", initialized.serverInfo.name)
                     self.assertIn("host model", initialized.instructions)
                     tools = await session.list_tools()
-                    self.assertEqual(len(tools.tools), 5)
+                    self.assertEqual(len(tools.tools), 9)
+                    self.assertIn("dx_capture_freebuff_session", {t.name for t in tools.tools})
+                    self.assertIn("dx_capture_codex_session", {t.name for t in tools.tools})
+                    self.assertIn("dx_check_capture", {t.name for t in tools.tools})
+                    self.assertIn("dx_start_analysis", {t.name for t in tools.tools})
                     info = await session.call_tool("dx_info", {})
                     self.assertFalse(info.isError)
+                    capture_check = await session.call_tool("dx_check_capture", {
+                        "session_id": "00000000-0000-4000-8000-000000000099"})
+                    self.assertFalse(capture_check.isError)
+                    self.assertFalse(json.loads(capture_check.content[0].text)["available"])
                     started = await session.call_tool("dx_prepare_analysis", {
                         "source_path": "example.json", "source_format": "normalized", "extractor_model": "synthetic-test"})
                     self.assertFalse(started.isError)

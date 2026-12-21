@@ -1,3 +1,7 @@
 include README.md
-recursive-include examples *.json *.toml
+recursive-include examples *.json *.jsonl *.csv *.toml *.md *.py
 recursive-include tests *.py
+recursive-include .opencode *.js *.py *.json
+prune .opencode/node_modules
+recursive-include freebuff *.py *.ps1 *.md
+recursive-include .agents *.md
